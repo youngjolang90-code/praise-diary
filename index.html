@@ -3,23 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://*.supabase.co; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src https://*.supabase.co; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#EDF4F1">
 <meta name="description" content="부모님을 칭찬하고 나만 보는 일기에 기록합니다.">
 <title>비밀 칭찬 일기</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=2">
 <script src="config.js"></script>
-<script src="theme.js"></script>
+<script src="theme.js?v=2"></script>
 </head>
 <body>
 <div id="demo" hidden>시험 모드입니다. 일기는 이 기기에만 저장됩니다.</div>
 <header id="tabs" hidden></header>
+<div id="scrim" hidden></div>
+<aside id="side" aria-label="날짜별 목록" hidden></aside>
 <main id="app"><p class="muted center">여는 중입니다…</p></main>
 <div id="toast" role="status" aria-live="polite"></div>
 <noscript>이 일기장은 자바스크립트를 켜야 쓸 수 있습니다.</noscript>
 <script src="supabase.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>

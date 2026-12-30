@@ -4,7 +4,9 @@ const C = window.DIARY_CONFIG || {};
 const DEMO = !C.url || !C.key;
 const LOCK_MS = 5 * 60 * 1000;
 const app = document.getElementById('app'), tabs = document.getElementById('tabs'), side = document.getElementById('side'), scrim = document.getElementById('scrim');
-const S = { uid: null, vault: null, raw: null, key: null, entries: [], view: '', draft: null, day: null, me: null, meErr: false };
+const POLICY = '2026-12-31', DOMAIN = '@id.gjyouthgroup.com';
+const INAPP = /KAKAOTALK|NAVER\(inapp|Instagram|FBAN|FBAV|\bLine\//i.test(navigator.userAgent);
+const S = { uid: null, id: null, legacy: false, vault: null, raw: null, key: null, entries: [], view: '', draft: null, day: null, me: null, meErr: false };
 const MAX_PHOTOS = 4;
 
 /* ---------- 작은 도구 ---------- */
@@ -63,6 +65,10 @@ function say(e) {
   console.error(m);
   if (/bucket not found|profile_cards/i.test(m)) return '사진과 프로필 기능이 아직 준비되지 않았습니다. 운영자에게 알려 주세요.';
   if (m.includes('daily_limit')) return '하루에 50편까지 쓸 수 있습니다. 내일 다시 써 주세요.';
+  if (/invalid login credentials/i.test(m)) return '아이디나 비밀번호가 맞지 않습니다.';
+  if (/already (been )?registered|already exists|id_taken/i.test(m)) return '이미 있는 아이디입니다. 다른 아이디로 정해 주세요.';
+  if (/rate limit|too many/i.test(m)) return '짧은 시간에 여러 번 시도했습니다. 몇 분 뒤 다시 해 주세요.';
+  if (/not allowed for this instance|signups.*disabled|logins are disabled|could not find the function/i.test(m)) return '아직 가입을 받을 준비가 되지 않았습니다. 운영자에게 알려 주세요.';
   if (/fetch|network|load failed/i.test(m)) return '인터넷 연결을 확인하고 다시 눌러 주세요. 쓰던 글은 그대로 있습니다.';
   if (/jwt|session|refresh/i.test(m)) return '로그인이 끊겼습니다. 새로고침한 뒤 다시 로그인해 주세요.';
   return '잘되지 않았습니다. 잠시 뒤 다시 눌러 주세요.';
@@ -108,6 +114,11 @@ async function unwrap(v, secret, slot) {
     return new Uint8Array(await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: un64(v['iv_' + slot]), additionalData: enc.encode(S.uid + ':' + slot) }, k, un64(v['key_' + slot])));
   } catch { return null; }
+}
+// 서버에는 비밀번호나 복구 키 대신, 되돌릴 수 없게 바꾼 값만 보냅니다.
+async function secretFor(kind, id, text) {
+  const base = await crypto.subtle.importKey('raw', enc.encode(text.normalize('NFKC')), 'PBKDF2', false, ['deriveBits']);
+  return b64(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(`praise-diary|${kind}|${id}`), iterations: ITER }, base, 256));
 }
 const importKey = raw => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
 async function seal(id, obj) {
@@ -191,21 +202,29 @@ const cleanRecovery = s => (s.toUpperCase().match(/[A-Z0-9]/g) || []).join('').m
 function remote() {
   const sb = window.supabase.createClient(C.url, C.key, { auth: { flowType: 'pkce' } });
   const ok = ({ data, error }) => { if (error) throw error; return data; };
+  const who = u => u ? { uid: u.id, id: u.email?.endsWith(DOMAIN) ? u.email.slice(0, -DOMAIN.length) : null } : null;
   return {
-    async session() { return ok(await sb.auth.getSession()).session?.user.id || null; },
+    async session() { return who(ok(await sb.auth.getSession()).session?.user); },
+    async signUp(id, secret) {
+      const { user, session } = ok(await sb.auth.signUp({ email: id + DOMAIN, password: secret }));
+      if (!session) throw new Error('signups disabled');
+      return who(user);
+    },
+    async logIn(id, secret) { return who(ok(await sb.auth.signInWithPassword({ email: id + DOMAIN, password: secret })).user); },
     async signIn(provider) {
       ok(await sb.auth.signInWithOAuth({ provider, options: { redirectTo: location.origin + location.pathname } }));
     },
     async signOut() { await sb.auth.signOut({ scope: 'local' }); },
     onOut(fn) { sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_OUT') setTimeout(fn, 0); }); },
     async profile() { return ok(await sb.from('profiles').select('user_id').eq('user_id', S.uid).maybeSingle()); },
-    async agree() { ok(await sb.from('profiles').insert({ user_id: S.uid, is_over_14: true, policy_version: C.policyVersion })); },
+    async register() { ok(await sb.from('profiles').insert({ user_id: S.uid, policy_version: POLICY })); },
     async vault() { return ok(await sb.from('vaults').select('*').eq('user_id', S.uid).maybeSingle()); },
-    async addVault(v) { ok(await sb.from('vaults').insert({ user_id: S.uid, ...v })); },
-    async setVault(v) {
-      const rows = ok(await sb.from('vaults').update(v).eq('user_id', S.uid).select('user_id'));
-      if (rows.length !== 1) throw new Error('vault not saved');
-    },
+    async addVault(v, proof) { ok(await sb.rpc('create_vault', { v, p_proof: proof })); },
+    async changePw(old, next, v) { ok(await sb.rpc('change_password', { p_old: old, p_new: next, v })); },
+    async changeRc(v, proof) { ok(await sb.rpc('change_recovery', { v, p_proof: proof })); },
+    async claim(id, secret, v, proof) { ok(await sb.rpc('claim_id', { p_id: id, p_new: secret, v, p_proof: proof })); },
+    async openRc(id, proof) { return ok(await sb.rpc('recovery_open', { p_id: id, p_proof: proof })); },
+    async resetPw(id, proof, secret, v) { return ok(await sb.rpc('recovery_reset', { p_id: id, p_proof: proof, p_new: secret, v })); },
     async list() {
       const all = [];
       for (let from = 0; ; from += 500) {
@@ -248,15 +267,25 @@ function local() {
   const get = () => JSON.parse(localStorage.getItem(K) || '{"in":false,"entries":[]}');
   const set = fn => { const d = get(); const r = fn(d); localStorage.setItem(K, JSON.stringify(d)); return r; };
   return {
-    async session() { return get().in ? 'demo' : null; },
-    async signIn() { set(d => { d.in = true; }); await start(); },
+    async session() { const d = get(); return d.in ? { uid: 'demo', id: d.id } : null; },
+    async signUp(id, secret) {
+      if (get().id) throw new Told(get().id === id ? '이미 있는 아이디입니다. 다른 아이디로 정해 주세요.' : '시험 모드에서는 계정을 하나만 만들 수 있습니다.');
+      set(d => { d.id = id; d.secret = secret; d.in = true; }); return { uid: 'demo', id };
+    },
+    async logIn(id, secret) {
+      const d = get(); if (!d.id || d.id !== id || d.secret !== secret) throw new Error('Invalid login credentials');
+      set(d => { d.in = true; }); return { uid: 'demo', id };
+    },
     async signOut() { set(d => { d.in = false; }); },
     onOut() {},
     async profile() { return get().agreed ? {} : null; },
-    async agree() { set(d => { d.agreed = true; }); },
+    async register() { set(d => { d.agreed = true; }); },
     async vault() { return get().vault || null; },
-    async addVault(v) { set(d => { d.vault = v; }); },
-    async setVault(v) { set(d => { Object.assign(d.vault, v); }); },
+    async addVault(v, proof) { set(d => { d.vault = v; d.proof = proof; }); },
+    async changePw(old, next, v) { set(d => { if (d.secret !== old) throw new Error('wrong_password'); d.secret = next; Object.assign(d.vault, v); }); },
+    async changeRc(v, proof) { set(d => { Object.assign(d.vault, v); d.proof = proof; }); },
+    async openRc(id, proof) { const d = get(); return d.id === id && d.proof === proof ? { uid: 'demo', ...d.vault } : null; },
+    async resetPw(id, proof, secret, v) { return set(d => { if (d.id !== id || d.proof !== proof) return false; d.secret = secret; d.in = false; Object.assign(d.vault, v); return true; }); },
     async list() { return get().entries; },
     async add(id, e) { return set(d => { const r = { id, ...e, created_at: new Date().toISOString() }; d.entries.unshift(r); return r; }); },
     async edit(id, e) { return set(d => Object.assign(d.entries.find(x => x.id === id), e)); },
@@ -286,16 +315,14 @@ function forget() {
   for (const u of urls.values()) URL.revokeObjectURL(u);
   urls.clear(); blobs.clear(); side.replaceChildren(); frame(false);
 }
+const setWho = w => { S.uid = w?.uid || null; S.id = w?.id || null; S.legacy = !!w && !w.id; };
 async function start() {
   try {
-    S.uid = await db.session();
+    setWho(await db.session());
     if (!S.uid) return login();
-    if (!await db.profile()) {
-      if (localStorage.getItem('diary-agreed') !== C.policyVersion) return consent();
-      await db.agree();
-    }
+    if (!await db.profile()) { if (S.legacy) return signOut(); await db.register(); }
     S.vault = await db.vault();
-    S.vault ? unlock() : setup();
+    if (S.vault) unlock(); else if (S.legacy) await signOut(); else finish();
   } catch (e) {
     put(h('h1', {}, '일기장을 열지 못했어요'), h('p', {}, say(e)), btn('다시 열기', start));
   }
@@ -303,7 +330,7 @@ async function start() {
 function inApp() {
   const kakao = /KAKAOTALK/i.test(navigator.userAgent);
   put(h('h1', {}, '크롬이나 사파리로 열어 주세요'),
-    h('p', {}, '지금은 다른 앱 안에서 열려 있어 로그인이 되지 않습니다.'),
+    h('p', {}, '다른 앱 안에서는 구글 로그인이 되지 않습니다.'),
     kakao && btn('기본 브라우저로 열기', () => { location.href = 'kakaotalk://web/openExternal?url=' + encodeURIComponent(location.href); }),
     btn('주소 복사하기', async () => {
       try { await navigator.clipboard.writeText(location.href); toast('주소를 복사했습니다'); }
@@ -312,77 +339,112 @@ function inApp() {
     h('p', { class: 'center' }, location.origin + location.pathname),
     h('p', { class: 'muted' }, '버튼이 되지 않으면 화면의 메뉴(점 세 개)에서 "다른 브라우저로 열기"를 누르거나, 복사한 주소를 크롬이나 사파리에 붙여넣어 주세요.'));
 }
-function agreeBoxes(onchange) {
-  const age = h('input', { type: 'checkbox', onchange }), priv = h('input', { type: 'checkbox', onchange });
-  const el = h('div', {},
-    h('label', { class: 'check' }, age, h('span', {}, '만 14세 이상입니다 (필수)')),
-    h('label', { class: 'check' }, priv, h('span', {}, '개인정보 수집·이용에 동의합니다 (필수)')),
-    h('p', { class: 'muted' }, '계정 확인을 위해 이메일과 이름, 프로필 사진을 받고 탈퇴할 때까지 보관합니다. 동의하지 않으셔도 되지만, 그러면 일기장을 쓸 수 없습니다. ',
-      h('a', { href: 'privacy.html', target: '_blank', rel: 'noopener' }, '자세히 보기')));
-  return { el, ok: () => age.checked && priv.checked };
+function field(id, text, props, hint) {
+  const input = h('input', { type: 'text', id, ...props });
+  return { input, el: h('div', { class: 'tight' }, h('label', { for: id }, text), input, hint && h('p', { class: 'muted' }, hint)) };
 }
-function login(msg) {
-  forget(); S.uid = S.vault = null;
-  const err = h('p', { class: 'error', role: 'alert' }, msg || '');
-  const known = localStorage.getItem('diary-agreed') === C.policyVersion;
-  const go = p => ev => busy(ev.currentTarget, err, async () => {
-    if (!known && !boxes.ok()) throw new Told('위의 두 항목을 확인하고 체크해 주세요.');
-    localStorage.setItem('diary-agreed', C.policyVersion);
-    await db.signIn(p);
-  });
-  const boxes = known ? null : agreeBoxes(() => { err.textContent = ''; });
-  put(h('div', { class: 'tight' }, h('h1', {}, '비밀 칭찬 일기'), h('p', {}, '내가 쓴 일기는 나만 볼 수 있습니다.')),
-    rules(true),
-    boxes && boxes.el, err,
-    h('div', { class: 'tight' },
-      C.google !== false && btn('구글로 시작하기', go('google'), 'google'),
-      C.kakao && btn('카카오로 시작하기', go('kakao'), 'kakao')),
-    known && h('p', { class: 'center' }, h('a', { href: 'privacy.html' }, '개인정보 처리방침')));
+const idField = (value, isNew) => field('uid', '아이디', { value: value || '', maxlength: 20, autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false', inputmode: 'email' }, isNew && '영어 소문자, 숫자, 밑줄(_)로 4~20자');
+const cleanId = f => f.input.value.trim().toLowerCase();
+function newId(f) {
+  const id = cleanId(f);
+  if (!/^[a-z0-9_]{4,20}$/.test(id)) throw new Told('아이디는 영어 소문자, 숫자, 밑줄(_)로 4~20자로 정해 주세요.');
+  return id;
 }
-function consent() {
-  forget();
-  const err = h('p', { class: 'error', role: 'alert' });
-  const boxes = agreeBoxes(() => { err.textContent = ''; });
-  put(h('h1', {}, '시작하기 전에 확인해 주세요'), boxes.el, err,
-    btn('동의하고 시작하기', ev => busy(ev.currentTarget, err, async () => {
-      if (!boxes.ok()) throw new Told('위의 두 항목을 확인하고 체크해 주세요.');
-      await db.agree(); localStorage.setItem('diary-agreed', C.policyVersion); await start();
-    })),
-    btn('동의하지 않고 가입 취소하기', ev => busy(ev.currentTarget, err, async () => { await db.wipe(); login('가입을 취소하고 계정 정보를 지웠습니다.'); }), 'second'));
-}
+const onEnter = (input, b) => input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) b.click(); });
+const home = () => go(drafting() ? 'write' : 'list');
 
-/* ---------- 일기 비밀번호 ---------- */
-function pwFields() {
-  const a = h('input', { type: 'password', id: 'pw1', autocomplete: 'new-password' });
-  const b = h('input', { type: 'password', id: 'pw2', autocomplete: 'new-password' });
+function login(msg) {
+  forget(); setWho(null); S.vault = null; S.view = 'login';
+  const err = h('p', { class: 'error', role: 'alert' }, msg || '');
+  const id = idField(localStorage.getItem('diary-id')), pw = field('pw', '비밀번호', { type: 'password', autocomplete: 'current-password' });
+  const b = btn('로그인', () => busy(b, err, async () => {
+    const name = cleanId(id);
+    if (!name || !pw.input.value) throw new Told('아이디와 비밀번호를 넣어 주세요.');
+    if (!/^[a-z0-9_]{4,20}$/.test(name)) throw new Told('아이디나 비밀번호가 맞지 않습니다.');
+    setWho(await db.logIn(name, await secretFor('login', name, pw.input.value)));
+    localStorage.setItem('diary-id', name);
+    if (!await db.profile()) await db.register();
+    S.vault = await db.vault();
+    if (!S.vault) return makeVault(pw.input.value);
+    const raw = await unwrap(S.vault, pw.input.value, 'pw');
+    if (!raw) throw new Told('일기를 여는 열쇠가 맞지 않습니다. "비밀번호를 잊었어요"에서 복구 키로 열어 주세요.');
+    await enter(raw); home();
+  }));
+  onEnter(id.input, b); onEnter(pw.input, b);
+  put(h('div', { class: 'tight' }, h('h1', {}, '비밀 칭찬 일기'), h('p', {}, '내가 쓴 일기는 나만 볼 수 있습니다.')),
+    rules(true), id.el, pw.el, err,
+    h('div', { class: 'tight' }, b, btn('처음이에요, 계정 만들기', () => signup(), 'second')),
+    h('div', { class: 'center' }, link('비밀번호를 잊었어요', () => recover(cleanId(id))),
+      C.google && !DEMO && link('구글로 쓰던 일기 이어 쓰기', async () => {
+        if (INAPP) return inApp();
+        try { await db.signIn('google'); } catch (e) { err.textContent = say(e); }
+      })),
+    h('p', { class: 'center' }, h('a', { href: 'privacy.html' }, '개인정보 처리방침')));
+}
+function signup() {
+  S.view = 'signup';
+  const err = h('p', { class: 'error', role: 'alert' }), id = idField('', true), f = pwFields('비밀번호');
+  put(h('div', { class: 'tight' }, h('h1', {}, '계정 만들기'), h('p', {}, '이메일이나 전화번호는 받지 않습니다.')),
+    id.el, f.el, err,
+    btn('계정 만들기', ev => busy(ev.currentTarget, err, async () => {
+      const name = newId(id), pw = f.get(name);
+      setWho(await db.signUp(name, await secretFor('login', name, pw)));
+      localStorage.setItem('diary-id', name);
+      await db.register(); await makeVault(pw);
+    })),
+    h('div', { class: 'center' }, link('이미 계정이 있어요', () => login())),
+    h('p', { class: 'center' }, h('a', { href: 'privacy.html' }, '개인정보 처리방침')));
+}
+/* ---------- 비밀번호 ---------- */
+function pwFields(text) {
+  const a = field('pw1', text + ' (8자 이상)', { type: 'password', autocomplete: 'new-password' }), b = field('pw2', text + ' 한 번 더', { type: 'password', autocomplete: 'new-password' });
   return {
-    el: h('div', { class: 'stack' },
-      h('div', { class: 'tight' }, h('label', { for: 'pw1' }, '새 일기 비밀번호 (8자 이상)'), a),
-      h('div', { class: 'tight' }, h('label', { for: 'pw2' }, '한 번 더'), b)),
-    get() {
-      if ([...a.value].length < 8) throw new Told('비밀번호는 8자 이상으로 정해 주세요.');
-      if (a.value !== b.value) throw new Told('두 비밀번호가 서로 다릅니다.');
-      return a.value;
+    el: h('div', { class: 'stack' }, a.el, b.el),
+    get(id) {
+      if ([...a.input.value].length < 8) throw new Told('비밀번호는 8자 이상으로 정해 주세요.');
+      if (id && a.input.value.toLowerCase() === id) throw new Told('비밀번호를 아이디와 다르게 정해 주세요.');
+      if (a.input.value !== b.input.value) throw new Told('두 비밀번호가 서로 다릅니다.');
+      return a.input.value;
     }
   };
 }
-function setup() {
-  frame(false);
-  const err = h('p', { class: 'error', role: 'alert' }), f = pwFields();
-  put(h('h1', {}, '일기 비밀번호를 정해 주세요'),
-    h('p', {}, '일기를 열 때마다 쓰는 비밀번호입니다. 구글이나 카카오 비밀번호와 다르게 정해 주세요.'),
-    f.el, err,
-    btn('다음', ev => busy(ev.currentTarget, err, async () => {
-      const pw = f.get(), raw = rand(32), rc = newRecovery();
-      const v = { iter: ITER, ...await wrap(raw, pw, 'pw'), ...await wrap(raw, rc, 'rc') };
-      try { await db.addVault(v); }
-      catch (e) {
-        // 다른 기기에서 먼저 정했다면 그 비밀번호를 씁니다. 덮어쓰지 않습니다.
-        if (e.code === '23505') { S.vault = await db.vault(); return unlock('다른 기기에서 이미 비밀번호를 정하셨습니다. 그 비밀번호를 넣어 주세요.'); }
-        throw e;
-      }
-      S.vault = v; S.raw = raw; S.key = await importKey(raw); S.entries = [];
-      showRecovery(rc, () => go('list'));
+// 새 일기 열쇠를 만들어 비밀번호와 복구 키로 각각 잠급니다.
+async function makeVault(pw) {
+  S.vault = null;
+  const raw = rand(32), rc = newRecovery();
+  const v = { iter: ITER, ...await wrap(raw, pw, 'pw'), ...await wrap(raw, rc, 'rc') };
+  try { await db.addVault(v, await secretFor('recovery', S.id, rc)); }
+  catch (e) {
+    if (e.code === '23505') { S.vault = await db.vault(); return unlock(); } // 다른 기기에서 먼저 만든 경우. 덮어쓰지 않습니다.
+    throw e;
+  }
+  S.vault = v; S.raw = raw; S.key = await importKey(raw); S.entries = [];
+  showRecovery(rc, () => go('list'));
+}
+// 가입 도중 끊겼을 때 이어서 마치기
+function finish() {
+  frame(false); S.view = 'finish';
+  const err = h('p', { class: 'error', role: 'alert' }), pw = field('pw', '비밀번호', { type: 'password', autocomplete: 'current-password' });
+  const b = btn('이어서 만들기', () => busy(b, err, async () => {
+    await db.logIn(S.id, await secretFor('login', S.id, pw.input.value)); await makeVault(pw.input.value);
+  }));
+  onEnter(pw.input, b);
+  put(h('h1', {}, '가입을 마저 해 주세요'), h('p', {}, `${S.id} 계정의 비밀번호를 한 번 더 넣어 주세요.`), pw.el, err, b, h('div', { class: 'center' }, link('로그아웃', signOut)));
+}
+// 구글로 쓰던 일기장에 아이디 붙이기. 일기와 사진은 그대로 이어집니다.
+function claim(raw, pw) {
+  frame(false); S.view = 'recovery';
+  const err = h('p', { class: 'error', role: 'alert' }), id = idField('', true);
+  put(h('h1', {}, '새로 쓸 아이디를 정해 주세요'),
+    h('p', {}, `이제 구글 대신 아이디로 로그인합니다. 지금까지 쓴 일기 ${S.entries.length}편은 그대로 이어집니다.`),
+    id.el, h('p', { class: 'muted' }, '비밀번호는 방금 넣은 일기 비밀번호를 그대로 씁니다. 구글에서 받은 이메일, 이름, 사진 정보는 지웁니다.'), err,
+    btn('이 아이디로 바꾸기', ev => busy(ev.currentTarget, err, async () => {
+      const name = newId(id), rc = newRecovery();
+      const v = { ...await wrap(raw, pw, 'pw'), ...await wrap(raw, rc, 'rc') };
+      await db.claim(name, await secretFor('login', name, pw), v, await secretFor('recovery', name, rc));
+      Object.assign(S.vault, v); S.id = name; S.legacy = false; localStorage.setItem('diary-id', name);
+      await db.logIn(name, await secretFor('login', name, pw)).catch(e => console.error(e.message || e));
+      showRecovery(rc, () => { go('list'); toast('이제 아이디로 로그인하시면 됩니다'); });
     })));
 }
 function showRecovery(rc, next) {
@@ -391,8 +453,9 @@ function showRecovery(rc, next) {
   const box = h('input', { type: 'checkbox' });
   put(h('h1', {}, '복구 키를 꼭 보관해 주세요'),
     h('p', {}, '비밀번호를 잊었을 때 일기를 여는 유일한 방법입니다. 둘 다 잃으면 운영자도 일기를 되살릴 수 없습니다.'),
-    h('div', { class: 'key' }, rc),
-    btn('파일로 저장하기', () => save('비밀 칭찬 일기 복구 키.txt', `비밀 칭찬 일기 복구 키\r\n\r\n${rc}\r\n\r\n비밀번호를 잊었을 때 필요합니다. 다른 사람에게 보여 주지 마세요.\r\n`), 'second'),
+    h('div', { class: 'tight' }, h('p', { class: 'muted center' }, `아이디: ${S.id}`), h('div', { class: 'key' }, rc)),
+    INAPP && h('p', {}, '지금 화면에서는 파일 저장이 안 될 수 있습니다. 복사하거나 종이에 적어 두세요.'),
+    btn('파일로 저장하기', () => save('비밀 칭찬 일기 복구 키.txt', `비밀 칭찬 일기 복구 키\r\n\r\n아이디: ${S.id}\r\n복구 키: ${rc}\r\n\r\n비밀번호를 잊었을 때 필요합니다. 다른 사람에게 보여 주지 마세요.\r\n`), 'second'),
     btn('복사하기', async () => { try { await navigator.clipboard.writeText(rc); toast('복구 키를 복사했습니다'); } catch { toast('글자를 길게 눌러 복사해 주세요'); } }, 'second'),
     h('p', { class: 'muted' }, '종이에 적어 두셔도 좋습니다. 이 화면을 나가면 같은 키를 다시 볼 수 없습니다.'),
     h('label', { class: 'check' }, box, h('span', {}, '복구 키를 안전한 곳에 보관했습니다')), err,
@@ -416,35 +479,51 @@ async function loadMe() {
 const sortEntries = () => S.entries.sort((a, b) => b.date.localeCompare(a.date) || b.at.localeCompare(a.at));
 function unlock(msg) {
   S.view = 'unlock'; frame(false);
-  const err = h('p', { class: 'error', role: 'alert' }, msg || '');
-  const pw = h('input', { type: 'password', id: 'pw', autocomplete: 'current-password' });
+  const err = h('p', { class: 'error', role: 'alert' }, typeof msg === 'string' ? msg : '');
+  const pw = field('pw', S.legacy ? '일기 비밀번호' : '비밀번호', { type: 'password', autocomplete: 'current-password' });
   const b = btn('일기장 열기', () => busy(b, err, async () => {
-    const raw = await unwrap(S.vault, pw.value, 'pw');
+    const raw = await unwrap(S.vault, pw.input.value, 'pw');
     if (!raw) throw new Told('비밀번호가 맞지 않습니다. 다시 넣어 주세요.');
-    await enter(raw); go(drafting() ? 'write' : 'list');
+    await enter(raw);
+    S.legacy ? claim(raw, pw.input.value) : home();
   }));
-  pw.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) b.click(); });
-  put(h('div', {}, h('p', { class: 'brand' }, '비밀 칭찬 일기'), h('h1', {}, '일기장이 잠겨 있습니다')),
-    h('div', { class: 'tight' }, h('label', { for: 'pw' }, '일기 비밀번호'), pw), err, b,
-    h('div', { class: 'center' }, link('비밀번호를 잊었어요', recover), link('로그아웃', signOut)));
-  pw.focus({ preventScroll: true });
+  onEnter(pw.input, b);
+  put(h('div', {}, h('p', { class: 'brand' }, S.id ? `${S.id}님의 일기장` : '비밀 칭찬 일기'), h('h1', {}, '일기장이 잠겨 있습니다')),
+    pw.el, err, b,
+    h('div', { class: 'center' }, link('비밀번호를 잊었어요', () => recover(S.id)), link('로그아웃', signOut)));
+  pw.input.focus({ preventScroll: true });
 }
-function recover() {
-  const err = h('p', { class: 'error', role: 'alert' }), f = pwFields();
-  const rc = h('input', { type: 'text', id: 'rc', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false', placeholder: 'ABCD-EFGH-…' });
-  put(h('h1', {}, '복구 키로 열기'), h('p', {}, '처음에 보관해 둔 복구 키를 넣고 새 비밀번호를 정해 주세요.'),
-    h('div', { class: 'tight' }, h('label', { for: 'rc' }, '복구 키 24자'), rc), f.el, err,
+function recover(known) {
+  const legacy = S.legacy, signedIn = !!S.uid;
+  const err = h('p', { class: 'error', role: 'alert' }), f = pwFields('새 비밀번호'), id = idField(known);
+  const rc = field('rc', '복구 키 24자', { autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false', placeholder: 'ABCD-EFGH-…' });
+  put(h('h1', {}, '복구 키로 비밀번호 바꾸기'), h('p', {}, '가입할 때 보관해 둔 복구 키를 넣고 새 비밀번호를 정해 주세요.'),
+    !legacy && id.el, rc.el, f.el, err,
     btn('비밀번호 바꾸고 열기', ev => busy(ev.currentTarget, err, async () => {
-      const pw = f.get();
-      const raw = await unwrap(S.vault, cleanRecovery(rc.value), 'rc');
-      if (!raw) throw new Told('복구 키가 맞지 않습니다. 빠진 글자가 없는지 확인해 주세요.');
-      const v = await wrap(raw, pw, 'pw');
-      await db.setVault(v); Object.assign(S.vault, v);
-      await enter(raw); toast('새 비밀번호로 바꿨습니다'); go(drafting() ? 'write' : 'list');
+      const wrong = new Told('아이디나 복구 키가 맞지 않습니다. 빠진 글자가 없는지 확인해 주세요.'), key = cleanRecovery(rc.input.value);
+      if (legacy) {
+        const pw = f.get(), raw = await unwrap(S.vault, key, 'rc');
+        if (!raw) throw wrong;
+        await enter(raw); return claim(raw, pw);
+      }
+      const name = newId(id), pw = f.get(name), proof = await secretFor('recovery', name, key), box = await db.openRc(name, proof);
+      if (!box) throw wrong;
+      const before = { uid: S.uid, vault: S.vault };
+      S.uid = box.uid; S.vault = box;
+      let v, secret;
+      try {
+        const raw = await unwrap(box, key, 'rc');
+        if (!raw) throw wrong;
+        v = await wrap(raw, pw, 'pw'); secret = await secretFor('login', name, pw);
+        if (!await db.resetPw(name, proof, secret, v)) throw wrong;
+        setWho(await db.logIn(name, secret)); localStorage.setItem('diary-id', name);
+        S.vault = await db.vault(); await enter(raw);
+      } catch (e) { if (S.uid !== before.uid || !S.key) { S.uid = before.uid; S.vault = before.vault; } throw e; }
+      toast('새 비밀번호로 바꿨습니다'); home();
     })),
-    link('돌아가기', () => unlock()),
-    h('p', { class: 'muted' }, '복구 키도 없다면 지난 일기는 열 수 없습니다. 새로 시작하려면 아래에서 탈퇴한 뒤 다시 가입해 주세요.'),
-    link('일기를 모두 지우고 탈퇴하기', leave, 'danger'));
+    h('div', { class: 'center' }, link('돌아가기', () => signedIn ? unlock() : login())),
+    h('p', { class: 'muted' }, '비밀번호와 복구 키를 모두 잃으면 지난 일기는 아무도 열 수 없습니다. 새 아이디로 다시 시작해 주세요.'),
+    signedIn && link('일기를 모두 지우고 탈퇴하기', leave, 'danger'));
 }
 
 /* ---------- 화면 이동 ---------- */
@@ -691,15 +770,15 @@ function settings() {
       T.set(id);
       for (const b of colors.children) b.setAttribute('aria-pressed', String(b === ev.currentTarget));
     } }, h('i', { 'aria-hidden': 'true' }), name)));
-  put(h('h1', {}, '설정'),
+  put(h('div', { class: 'tight' }, h('h1', {}, '설정'), h('p', { class: 'muted' }, `아이디: ${S.id}`)),
     h('div', { class: 'card' }, h('div', { class: 'q' }, h('b', { id: 'clabel' }, '색상'), colors)),
     btn('일기장 잠그기', () => { lock(); }, 'second'),
-    btn('일기 비밀번호 바꾸기', changePw, 'second'),
+    btn('비밀번호 바꾸기', changePw, 'second'),
     btn('복구 키 새로 받기', async () => {
       if (!await dialog([h('h2', {}, '새 복구 키를 받을까요?'), h('p', {}, '예전 복구 키는 더 이상 쓸 수 없게 됩니다.')], [['새로 받기', true], ['그만두기', false, 'second']])) return;
       try {
         const rc = newRecovery(), v = await wrap(S.raw, rc, 'rc');
-        await db.setVault(v); Object.assign(S.vault, v); showRecovery(rc, () => go('settings'));
+        await db.changeRc(v, await secretFor('recovery', S.id, rc)); Object.assign(S.vault, v); showRecovery(rc, () => go('settings'));
       } catch (e) { toast(say(e)); }
     }, 'second'),
     btn('내 일기 내려받기', async () => {
@@ -726,14 +805,14 @@ function admin(s) {
     btn('설정으로 돌아가기', () => go('settings'), 'second'));
 }
 function changePw() {
-  const err = h('p', { class: 'error', role: 'alert' }), f = pwFields();
-  const cur = h('input', { type: 'password', id: 'cur', autocomplete: 'current-password' });
-  put(h('h1', {}, '일기 비밀번호 바꾸기'), h('div', { class: 'tight' }, h('label', { for: 'cur' }, '지금 비밀번호'), cur), f.el, err,
+  const err = h('p', { class: 'error', role: 'alert' }), f = pwFields('새 비밀번호'), cur = field('cur', '지금 비밀번호', { type: 'password', autocomplete: 'current-password' });
+  put(h('h1', {}, '비밀번호 바꾸기'), cur.el, f.el, err,
     btn('바꾸기', ev => busy(ev.currentTarget, err, async () => {
-      const pw = f.get();
-      if (!await unwrap(S.vault, cur.value, 'pw')) throw new Told('지금 비밀번호가 맞지 않습니다.');
+      const pw = f.get(S.id);
+      if (!await unwrap(S.vault, cur.input.value, 'pw')) throw new Told('지금 비밀번호가 맞지 않습니다.');
       const v = await wrap(S.raw, pw, 'pw');
-      await db.setVault(v); Object.assign(S.vault, v); go('settings'); toast('비밀번호를 바꿨습니다');
+      await db.changePw(await secretFor('login', S.id, cur.input.value), await secretFor('login', S.id, pw), v);
+      Object.assign(S.vault, v); go('settings'); toast('비밀번호를 바꿨습니다');
     })), btn('그만두기', () => go('settings'), 'second'));
 }
 function lock() { const d = S.draft; forget(); S.draft = d; document.querySelectorAll('dialog').forEach(x => x.close()); unlock(); }
@@ -743,7 +822,7 @@ async function signOut() {
 }
 async function leave() {
   if (!await dialog([h('h2', {}, '정말 탈퇴할까요?'), h('p', {}, '계정과 모든 일기, 사진, 프로필이 바로 지워지고 되살릴 수 없습니다. 남기고 싶은 일기는 먼저 내려받아 주세요.')], [['모두 지우고 탈퇴하기', true], ['그만두기', false, 'second']])) return;
-  try { await db.wipe(); S.draft = null; localStorage.removeItem('diary-agreed'); login('탈퇴했습니다. 일기를 모두 지웠습니다.'); }
+  try { await db.wipe(); S.draft = null; localStorage.removeItem('diary-agreed'); localStorage.removeItem('diary-id'); login('탈퇴했습니다. 일기를 모두 지웠습니다.'); }
   catch (e) { toast(say(e)); }
 }
 
@@ -756,7 +835,6 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('beforeunload', e => { if (drafting()) e.preventDefault(); });
 
 document.getElementById('demo').hidden = !DEMO;
-if (/KAKAOTALK|NAVER\(inapp|Instagram|FBAN|FBAV|\bLine\//i.test(navigator.userAgent)) { inApp(); return; }
 if (!window.crypto?.subtle) { put(h('h1', {}, '이 브라우저에서는 열 수 없어요'), h('p', {}, '주소가 https로 시작하는지 확인하고, 최신 크롬이나 사파리로 열어 주세요.')); return; }
 db = DEMO ? local() : remote();
 db.onOut(() => { if (S.uid) login('로그아웃되었습니다.'); });

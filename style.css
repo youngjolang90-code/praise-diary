@@ -141,3 +141,5 @@ input:disabled+.add-photo{opacity:.55}
 .with-side #side{visibility:visible;transform:none;z-index:4;left:calc(50% - 415px);top:78px;bottom:20px;width:260px;padding:14px;border-radius:20px}
 }
 @media (prefers-reduced-motion:reduce){#side{transition:none}}
+.bar .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.key{padding-inline:max(16px,calc(50% - 9.2ch))}
